@@ -1,0 +1,367 @@
+seed: 42
+# auto -> CUDA if present, else CPU. Override with --device.
+device: auto
+
+# ---------------------------------------------------------------- dataset ---
+# Episodes are generated once, written to disk, and replayed identically by
+# every model. Splits are disjoint: models learn on train, are selected on val,
+# and are reported on test.
+data:
+  dir: datasets
+  train_episodes: 200
+  val_episodes: 40
+  test_episodes: 60
+  # Structural variety. These are *placements*, not edge generators: links are
+  # always formed from position, so movement drives the topology. Placement is
+  # what carries structure through mobility.
+  families: [uniform, clustered, grid, corridor]
+  placements: [uniform, clustered, grid, corridor]
+  node_sizes: [60]
+  # Held-out generalisation probes, built as extra test sets.
+  transfer_node_sizes: [40, 90]
+
+network:
+  area_size_m: 1000.0
+  # 0.90: static<->static links never expire, so a largely-static network drives
+  # the mobility-stability term to its ceiling and it stops ranking hosts. Tuned
+  # against scripts/check_dataset.py, not against model results.
+  mobile_fraction: 0.90
+  min_speed_mps: 1.0
+  max_speed_mps: 20.0
+
+mobility:
+  patterns:
+    static: 0.00
+    random_walk: 0.25
+    random_waypoint: 0.30
+    gauss_markov: 0.20
+    reference_point_group: 0.15
+    manhattan: 0.10
+  time_step_s: 1.0
+  gauss_markov_alpha: 0.75
+  pause_steps: [0, 3]
+  group_count: 3
+  group_radius_m: 120.0
+  manhattan_block_m: 125.0
+
+topology:
+  # Link formation. Both models are position-based so mobility actually drives
+  # the graph; `waxman` adds a distance-decay probability on top of the range
+  # limit, `disk` is a hard threshold.
+  link_model: disk          # disk | waxman
+  waxman_alpha: 0.4
+  waxman_beta: 0.1
+  # Large-scale physical channel. `log_distance` replaces the old normalised-
+  # distance quality curves with a link budget while preserving the E x 4 edge
+  # interface. Use `legacy` only to reproduce the archived pre-extension runs.
+  radio_model: log_distance # legacy | log_distance
+  carrier_frequency_hz: 2.4e9
+  tx_power_dbm: 20.0
+  combined_antenna_gain_db: 0.0
+  reference_distance_m: 1.0
+  path_loss_exponent: 3.0
+  # One symmetric draw per node pair, fixed for the entire episode and replayed
+  # identically for every policy.
+  shadowing_std_db: 4.0
+  channel_bandwidth_hz: 20.0e6
+  noise_figure_db: 7.0
+  min_snr_db: 0.0
+  capacity_reference_bps: 100.0e6
+  phy_efficiency: 1.0
+  # Target rate used by the Rayleigh-outage packet-loss approximation.
+  outage_spectral_efficiency: 1.0
+  payload_bits: 1.0e6
+  max_packet_loss: 0.95
+  # End-to-end reliability floor used by placement and active-service SLA checks.
+  min_path_success: 0.60
+  static_static_range_m: 260.0
+  mobile_static_range_m: 225.0
+  # Raised alongside mobile_fraction=0.90: when almost every node is mobile,
+  # mobile<->mobile becomes the dominant link type, so its range now sets the
+  # network's connectivity and 140 m left only ~3.7 feasible hosts per decision.
+  mobile_mobile_range_m: 185.0
+  max_neighbors: 10
+  rebuild_interval: 2
+  link_margin_m: 10.0
+  # The following slopes are used only when radio_model=legacy.
+  bandwidth_base: 1.0
+  bandwidth_slope: 0.50
+  latency_base: 0.010
+  latency_slope: 0.140
+  packet_loss_slope: 0.25
+  # placement shape parameters
+  cluster_count: 4
+  cluster_spread_m: 110.0
+  cluster_stray_frac: 0.15
+  grid_jitter_m: 45.0
+  corridor_width_m: 130.0
+
+# What the centralised controller actually sees. A controller with instantaneous
+# perfect global state is a strong assumption on a topology whose median link
+# survives ~8 s: any real one acts on a view that is already out of date.
+# delay_steps > 0 shifts the network view that many steps into the past. The
+# service vector stays current (the request is arriving now) and the environment
+# still validates the chosen action against the TRUE mask, so acting on a stale
+# view can produce an invalid placement -- which is the honest consequence.
+observation:
+  delay_steps: 0
+  # false (default) mirrors how real systems divide the work: the HOST enforces
+  # feasibility locally, because it knows its own state, while the CONTROLLER
+  # reasons over a stale global picture. Setting it true makes the controller's
+  # stale feasibility view authoritative, which collapses rather than degrades --
+  # at delay 1, ~75% of picks name a node that has since become infeasible and
+  # ~47% of arrivals end as invalid actions. Keep true only as a stress test.
+  delay_mask: false
+  # Verification only: true appends a constant 13th column to the server observation (zeroed in the basic
+  # profile). Keep false in every real run. A training key.
+  v4_node_width: false
+
+# Control-plane redundancy. The primary orchestrator can fail; a standby takes
+# over until the primary restarts. The standby is deliberately worse in two ways
+# that a real hot-spare is worse: its state replication lags further behind, and
+# it runs a fixed rule rather than the trained policy. Outages are pre-rolled
+# into the episode record so every model faces the same ones.
+orchestrator:
+  # NOTE: this flag is read at DATASET BUILD time as well as at run time, because
+  # the outage schedule is pre-rolled into each episode. Turning it on for an
+  # experiment without rebuilding the dataset yields zero outages.
+  enabled: false
+  failure_prob: 0.010        # per step, primary goes down
+  recovery_steps: 5          # restart time before the primary resumes
+  backup: true               # false: no placement at all while the primary is down
+  backup_delay_steps: 3      # standby's view lags this far behind (replication lag)
+  backup_policy: NodeRanking # the rule the standby falls back to
+
+# Diurnal demand. One episode spans 24 h, so a 200-step episode advances 7.2 min
+# per step. Values are relative arrival intensity per hour of day; a step draws a
+# request with that probability, and otherwise nothing arrives at all. The daily
+# profile gives the load its variation over the day: busy daytime hours, quiet
+# night steps with no arrival, and the night/day admission metrics.
+diurnal:
+  enabled: true
+  start_hour: 6.0            # episodes open at 06:00 so the night block is contiguous
+  night_start: 22.0
+  night_end: 5.0
+  profile: [0.15, 0.12, 0.10, 0.10, 0.12, 0.20,    # 00-05  night trough
+            0.45, 0.75, 0.95, 1.00, 0.95, 0.90,    # 06-11  morning ramp
+            0.85, 0.90, 0.95, 1.00, 0.95, 0.90,    # 12-17  afternoon plateau
+            0.85, 0.70, 0.55, 0.35, 0.22, 0.18]    # 18-23  evening decay
+
+failure:
+  node_failure_prob: 0.02
+  regional_prob: 0.45
+  regional_radius_m: 200.0
+  node_recovery_prob: 0.15
+  max_failed_fraction: 0.25
+  recovery_restore: [0.45, 0.90]
+  recovery_memory_steps: 6
+
+service:
+  traffic_mix: {low: 0.40, medium: 0.35, high: 0.25}
+  low:    {cpu: [0.04, 0.16], storage: [0.04, 0.16], bw: [0.04, 0.18], delay: [0.30, 0.90], duration: [3, 10]}
+  medium: {cpu: [0.10, 0.32], storage: [0.10, 0.34], bw: [0.10, 0.36], delay: [0.18, 0.70], duration: [5, 18]}
+  high:   {cpu: [0.18, 0.55], storage: [0.18, 0.58], bw: [0.22, 0.62], delay: [0.08, 0.45], duration: [8, 30]}
+  priority: [0.2, 1.0]
+  connectivity_req: [0.0, 0.5]
+  mobile_source_prob: 0.70
+
+reward:
+  accept: 1.0
+  priority_bonus: 0.30
+  delay: 0.45
+  energy: 0.20
+  mobility_stability: 1.00
+  degraded_resilience: 0.25
+  recovery_reuse: 0.30
+  handoff_success: 0.80
+  handoff_drop: 1.20
+  restore_speed: 1.00
+  restore_tau: 3.0
+  # Backup-neighbour bonus: an admission pays backup_redundancy x min(1, usable
+  # neighbours of the chosen server / backup_target).
+  backup_redundancy: 0.60
+  backup_target: 8
+  topology_adapt: 0.50
+  continuity: 0.40
+  continuity_cap: 3
+  outage_backlog: 0.15
+  invalid_action: 1.0
+  false_reject: 0.60
+  correct_reject: 0.05
+  # Charged on over-subscription: how much of the request the chosen host could
+  # not actually accommodate. Only bites when env.capacity_in_mask is false
+  # (the shipped default); with capacity back in the mask a short node is never
+  # offered, so this can never fire.
+  overload: 8.00
+  # Penalise expected end-to-end packet loss in log-distance radio mode.
+  packet_loss: 0.75
+  # Charged on the fraction of live tasks whose path has drifted outside the
+  # delay budget they were admitted under. Only mobility can breach it: the mask
+  # enforces the budget at placement time and nothing re-checks it afterwards.
+  sla_violation: 0.40
+  clip: 5.0
+
+env:
+  max_steps: 200
+  # Set true for experiments that offer a dequeued handoff on quiet steps and
+  # detach failed tasks from their servers immediately. Keep false to replay the
+  # saved results under their original handoff lifecycle.
+  fix_handoff_lifecycle: false
+  # Where capacity is enforced. true: a node short on CPU or storage is struck
+  # from the feasibility mask, so it is simply not an option -- capacity can
+  # never be overcommitted, and refusing a request is never the better choice.
+  # false: the node stays selectable and over-subscription is charged through
+  # `reward.overload`, which is what makes admission control a real decision.
+  capacity_in_mask: false
+  # Background load already committed on every node at episode start, as a
+  # fraction of its capacity. 0.0 leaves nodes empty; 0.99 leaves 1% free, which
+  # is how you force scarcity without waiting for arrivals to accumulate.
+  initial_load: 0.80
+  min_energy: 0.10
+  proc_delay_range: [0.02, 0.30]
+  reliability_range: [0.75, 1.0]
+  capacity_range: [0.45, 1.0]
+  energy_per_cpu: 0.10
+  energy_base: 0.05
+
+model:
+  hidden_dim: 128
+  gat_heads: 4
+  gat_layers: 2
+  dropout: 0.10
+  temporal_layers: 1
+  temporal_history_len: 5
+  prior_weight: 1.0
+  # Enhanced variants. false: the 15-policy set stays unchanged.
+  # true: adds MAGARL-Lite (E1: no GRU), MAGARL-A and MAGARL-Lite-A (E2: admission
+  # bias) and the CLPP+Admission rule (the same prior and bias without learning).
+  enhanced_variants: false
+  # E2 admission bias on the reject logit: b = clip((A_reject - max_h A_h) / temperature,
+  # -clip, +clip) x weight, where A is the one-step reward estimate from the reward's own weights.
+  admission_weight: 1.0
+  admission_temperature: 1.0
+  admission_clip: 3.0
+
+ppo:
+  lr: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.20
+  epochs: 4
+  rollout_steps: 512
+  minibatch_size: 128
+  entropy_coef: 0.01
+  value_coef: 0.50
+  max_grad_norm: 0.5
+  target_kl: 0.03
+
+dsac:
+  lr: 0.0003
+  gamma: 0.99
+  tau: 0.005
+  batch_size: 48
+  replay_size: 8000
+  min_replay_size: 500
+  updates_per_step: 1
+  update_every: 1
+  alpha: 0.20
+  automatic_entropy_tuning: true
+  target_entropy_scale: 0.60
+  grad_clip_norm: 5.0
+
+# Metrics known to be structurally pinned: the decision they measure is settled
+# upstream of the policy -- usually by the feasibility mask -- so they cannot rank
+# models however sensible they look. Listing one here downgrades check_dataset's
+# FAIL to an ACK so the pipeline can run, but it is an acknowledgement, not a fix:
+# either make the decision reachable, or drop the metric from METRICS in
+# scripts/run_experiment.py. An empty list makes every pinned metric a hard fail.
+validation:
+  known_pinned:
+    # Every model in the comparison set is masked, so an invalid action is
+    # unreachable -- UNLESS observation.delay_mask is true, which lets a
+    # controller act on a stale feasibility view. Remove this entry when running
+    # that stress mode, or the guard will suppress a signal that does vary.
+    - invalid_action
+
+# Policy-gradient family (Cao et al., IEEE IoT-J 2025, and its RL-IoT
+# predecessor). lr and update cadence follow the paper: 0.005, every 100
+# services. type_low/type_high split a request by its mean (cpu, storage, bw)
+# demand into light / medium / heavy, which is what selects the attribute set.
+# Own configuration of the baselines . A baseline row
+# (spec.own_config) runs the same world -- same episodes, mobility, arrivals and failure events --
+# without MAGARL's provisions: evicted tasks re-offered only by
+# its own rule (AlwaysMigrate: route breaks; all others: none, the task is lost), the basic
+# observation without MAGARL's cross-layer columns, its published score or attribute set, and its own
+# training objective (revenue-to-cost). MAGARL and its two ablations keep the provisions.
+# enabled false: every row gets the provisions.
+# provisions_view: also evaluate every trained policy with the provisions on (prov_* columns). The
+# provisions are failover and mobility relief (the re-offer of evicted tasks).
+own_config:
+  enabled: true
+  provisions_view: true
+  # Whether an evicted task lost because relief is off is charged in the score (the drop cost of a
+  # refused handoff). false (default): the reward prices
+  # decisions only -- as for MAGARL, whose evicted tasks that expire in its queue before being offered
+  # cost nothing; the loss still shows in the Served and Handoff columns.
+  charge_lost_evictions: false
+
+pg:
+  lr: 0.005
+  update_every: 100
+  hidden_dim: 64
+  baseline_momentum: 0.90
+  grad_clip_norm: 5.0
+  type_low: 0.15
+  type_high: 0.30
+  # Own configuration (17 Nov 2026): the published attribute matrix (Cao et al. 2025, four attributes
+  # per node chosen by service class; RL-IoT a fixed set) instead of the 12 node columns and the
+  # request vector. The classes are decided in this order: high-resource (mean demand >= type_high),
+  # low-delay (latency budget <= delay_low s), multi-connectivity (connectivity requirement >=
+  # conn_high), otherwise 'other'. delay_low and conn_high are this build's adaptation choices.
+  own_attributes: true
+  delay_low: 0.25
+  conn_high: 0.25
+
+# Revenue-to-cost accounting, in the sense used by the softwarised-resource
+# literature: revenue is what a service asks for, cost is what the substrate
+# actually spends. They differ by path length, because bandwidth is spent on
+# every hop. Equal weights unless you have a reason to price one resource above
+# another.
+efficiency:
+  alpha_cpu: 1.0
+  beta_storage: 1.0
+  gamma_bandwidth: 1.0
+
+experiment:
+  train_steps: 10000
+  # Episodes drawn from each split. val selects, test reports.
+  val_episodes: 10
+  test_episodes: 30
+  # 42 training seeds, 42-83.
+  seeds: [42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83]
+  # Comparison set: own9 = the 9 policies with baselines in their own
+  # configuration (without AlwaysMigrate and NeverMigrate); own11 = own9 plus those two;
+  # letter15 = an earlier set of 15 policies.
+  policy_set: own9
+  out_dir: results
+  # Checkpoints . true: after the training of each (policy, seed), and
+  # before any evaluation, the trained agent is saved to <checkpoint_dir>/<policy_slug>__seed<N>.pt with a
+  # sidecar .json (a rule-based policy gets the sidecar only). Saving reads the agent and draws no random
+  # number, so no result changes. scripts/replay_checkpoints.py then re-scores the saved policies under
+  # other evaluation-only switches (env.fix_handoff_lifecycle, episode counts, provisions_view ...) without
+  # retraining; the evaluation-only keys are listed in evaluation/checkpoints.py (EVAL_ONLY_KEYS).
+  save_checkpoints: true
+  # "<results>" stands for this run's out_dir. Copy this folder off the server with the results.
+  checkpoint_dir: "<results>/checkpoints"
+  # Map plots and result figures . true: during the test evaluation an
+  # observe-only recorder saves map data of one representative episode per layout (uniform, clustered, grid,
+  # corridor) to <results>/map_data/, and right after the result files the program draws four map types into
+  # <results>/maps/ and five result figures into <results>/figures/. The recorder reads the environment, copies
+  # arrays and draws no random number, so no result changes. Needs matplotlib; without it one line is printed
+  # and the run finishes with all CSV files. Off with --no-plots. Evaluation-only key (EVAL_ONLY_KEYS).
+  map_plots: true
+  torch_threads: 4
+  # Points on the long-term trajectory written to timeseries.csv. Metrics there
+  # are cumulative to the end of each bin, so bin k reads as "the value up to
+  # this fraction of the episode" rather than "the value during this slice".
+  timeseries_bins: 10
